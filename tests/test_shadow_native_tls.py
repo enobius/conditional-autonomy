@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 from tools import shadow_native_tls as native
 from tools import shadow_native_tls_entry as entry
 from tools import shadow_native_tls_relay as relay
-from tools.shadow_diagnostics import Failure, Stage, PREFIX
+from tools.shadow_diagnostics import Failure, PREFIX, Stage, entry_failure
 from tools.shadow_native_tls_entry import TOKEN_FILE, load_token
 
 
@@ -264,6 +264,24 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                         self.assertEqual(native.run(file, Path('tools'), 'prompt', 'dummy-native-only', 'unused'), b'{}')
                 prefix = ['create', 'inspect'] if unexpected else ['create', 'inspect', 'collect']
                 self.assertEqual(calls, prefix + ['reviewer-removed', 'topology-cleanup', 'unlink'])
+
+    def test_run_preserves_reviewer_reported_failure_when_relay_is_inconclusive(self):
+        marker = (PREFIX + Stage.CLI_FAILURE.value + '\n').encode('ascii')
+        reported = entry_failure(marker)
+        with patch.object(native, 'native_policy'), \
+                patch.object(native.os, 'getuid', return_value=1001, create=True), \
+                patch.object(native.os, 'getgid', return_value=1002, create=True), \
+                patch.object(native, 'secret_file', return_value=nullcontext('dummy-file')), \
+                patch.object(native, 'topology', return_value=nullcontext(('dummy-network', '172.30.0.2'))), \
+                patch.object(native, 'reviewer_command', return_value=['docker', 'create']), \
+                patch.object(native, 'assert_reviewer'), patch.object(native, 'remove'), \
+                patch.object(native, 'execute', side_effect=(b'', b'[{}]', b'READY\nTLS_STREAM\n')) as docker, \
+                patch.object(native, 'collect', side_effect=reported), self.assertRaises(Failure) as error:
+            native.run('binary', 'tools', 'prompt', 'dummy-token', 'policy')
+
+        self.assertEqual(docker.call_args.args[0][:3], ['logs', '--tail', '16'])
+        self.assertIs(error.exception, reported)
+        self.assertEqual(error.exception.log_label, 'reviewer-reported: cli-failure-unclassified')
 
 
 def record(data, content_type=22):
