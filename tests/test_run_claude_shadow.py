@@ -1,9 +1,12 @@
 """Local unit tests for direct shadow execution, with a fake CLI."""
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -31,6 +34,17 @@ class ShadowRunnerTests(unittest.TestCase):
                 patch.object(runner.subprocess, 'run', side_effect=fake):
             runner.run(self.binary, self.destination, prompt='untrusted diff data',
                        oauth_token='dummy-provider-token', runner_temp=self.root)
+
+    def test_generic_cli_failure_logs_type_not_exception_message(self):
+        out, err = io.StringIO(), io.StringIO()
+        args = ['run_claude_shadow', '--binary', str(self.binary), '--destination', str(self.destination)]
+        with patch.object(sys, 'argv', args), patch.dict(os.environ, {'RUNNER_TEMP': str(self.root)}), \
+                patch.object(runner, 'run', side_effect=OSError('private CLI details')) as run, \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(runner.main(), 1)
+            run.assert_called_once()
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(err.getvalue(), 'Shadow CLI failed closed: OSError\n')
 
     def test_environment_is_allowlisted_and_output_extracted(self):
         value = {'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 2,

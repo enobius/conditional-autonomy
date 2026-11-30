@@ -143,7 +143,11 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), b'')
 
     def test_native_entry_emits_only_fixed_credential_and_cli_failure_labels(self):
-        for token_error, expected in ((True, Stage.CREDENTIAL), (False, Stage.AUTH_REPORTED)):
+        for token_error, cli_stage, expected in (
+            (True, Stage.AUTH_REPORTED, Stage.CREDENTIAL),
+            (False, Stage.AUTH_REPORTED, Stage.AUTH_REPORTED),
+            (False, Stage.CLEANUP, Stage.CLI_FAILURE),
+        ):
             errors = io.StringIO()
             output = io.BytesIO()
             streams = SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(b'dummy private prompt')),
@@ -153,7 +157,7 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                     side_effect=ValueError('dummy credential details') if token_error else None), \
                     tempfile.TemporaryDirectory() as directory, patch.object(entry, 'tempfile', SimpleNamespace(
                     TemporaryDirectory=lambda **_: nullcontext(directory))), \
-                    patch.object(entry, 'run', side_effect=Failure(Stage.AUTH_REPORTED)) as run:
+                    patch.object(entry, 'run', side_effect=Failure(cli_stage)) as run:
                 self.assertEqual(entry.main(), 1)
                 self.assertEqual(run.call_count, 0 if token_error else 1)
             self.assertEqual(errors.getvalue(), PREFIX + expected.value + '\n')

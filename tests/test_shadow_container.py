@@ -105,16 +105,20 @@ class ContainerTests(unittest.TestCase):
 
     def test_real_pipes_only_forward_one_exact_native_failure_marker(self):
         marker = (PREFIX + Stage.AUTH_REPORTED.value + '\n').encode('ascii')
+        host_only_marker = (PREFIX + Stage.CLEANUP.value + '\n').encode('ascii')
         ordinary = b'private stdout goes nowhere'
-        for payload, expected in ((marker, Stage.AUTH_REPORTED),
-                                  (b'stderr canary\n' + marker, Stage.REVIEWER_EXIT),
-                                  (marker * 2, Stage.REVIEWER_EXIT),
-                                  (marker + b'x' * 300, Stage.REVIEWER_EXIT),
-                                  (b'CLAUDE_SHADOW_DIAGNOSTIC=private-canary\n', Stage.REVIEWER_EXIT)):
+        for payload, expected, source in (
+            (marker, Stage.AUTH_REPORTED, 'reviewer-reported'),
+            (b'stderr canary\n' + marker, Stage.REVIEWER_EXIT, 'host-observed'),
+            (marker * 2, Stage.REVIEWER_EXIT, 'host-observed'),
+            (marker + b'x' * 300, Stage.REVIEWER_EXIT, 'host-observed'),
+            (host_only_marker, Stage.REVIEWER_EXIT, 'host-observed'),
+            (b'CLAUDE_SHADOW_DIAGNOSTIC=private-canary\n', Stage.REVIEWER_EXIT, 'host-observed'),
+        ):
             script = f'import os; os.write(1, {ordinary!r}); os.write(2, {payload!r}); raise SystemExit(1)'
             with self.subTest(expected=expected), patch.object(container.subprocess, 'run',
                     return_value=SimpleNamespace(returncode=0, stderr=b'')), self.assertRaises(Failure) as error:
                 container.collect([sys.executable, '-c', script], b'dummy prompt', NAME, timeout=5,
                                   native_diagnostics=True)
             self.assertIs(error.exception.stage, expected)
-            self.assertEqual(str(error.exception), expected.value)
+            self.assertEqual(error.exception.log_label, f'{source}: {expected.value}')

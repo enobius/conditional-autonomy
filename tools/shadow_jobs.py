@@ -142,7 +142,7 @@ def main():
         else:
             validate_result(args.bundle, args.response_dir, args.refetched_dir, args.destination)
     except Failure as exc:
-        print('Isolated shadow job failed closed:', exc.stage.value, file=sys.stderr)
+        print('Isolated shadow job failed closed:', exc.log_label, file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
         print('Isolated shadow job failed closed:', type(exc).__name__, file=sys.stderr)

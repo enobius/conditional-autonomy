@@ -25,11 +25,18 @@ class Stage(str, Enum):
 
 
 class Failure(ValueError):
-    def __init__(self, stage):
-        if not isinstance(stage, Stage):
+    def __init__(self, stage, *, reviewer_reported=False):
+        if not isinstance(stage, Stage) or type(reviewer_reported) is not bool:
             raise TypeError('expected a fixed shadow diagnostic')
         self.stage = stage
+        self.reviewer_reported = reviewer_reported
         super().__init__(stage.value)
+
+    @property
+    def log_label(self):
+        # A relayed marker is a hint, not a host observation or attestation.
+        prefix = 'reviewer-reported: ' if self.reviewer_reported else 'host-observed: '
+        return prefix + self.stage.value
 
 
 @contextmanager
@@ -49,6 +56,8 @@ PREFIX = 'CLAUDE_SHADOW_DIAGNOSTIC='
 
 
 def entry_failure(stderr):
-    """Accept one exact line from the trusted entry; never echo child stderr."""
-    return next((stage for stage in ENTRY_STAGES if stderr == (PREFIX + stage.value + '\n').encode('ascii')),
-                Stage.REVIEWER_EXIT)
+    """Map one exact allowlisted line to a hint; never echo child stderr."""
+    for stage in ENTRY_STAGES:
+        if stderr == (PREFIX + stage.value + '\n').encode('ascii'):
+            return Failure(stage, reviewer_reported=True)
+    return Failure(Stage.REVIEWER_EXIT)

@@ -166,7 +166,7 @@ def collect(args, prompt, name, *, timeout=600, native_diagnostics=False):
     if expired:
         raise Failure(Stage.TIMEOUT)
     if proc.returncode != 0:
-        raise Failure(entry_failure(stderr) if native_diagnostics else Stage.REVIEWER_EXIT)
+        raise entry_failure(stderr) if native_diagnostics else Failure(Stage.REVIEWER_EXIT)
     return bytes(stdout)
 
 
