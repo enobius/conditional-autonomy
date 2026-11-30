@@ -1,15 +1,19 @@
 """Local unit tests for direct shadow execution, with a fake CLI."""
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tools import run_claude_shadow as runner
+from tools.shadow_diagnostics import Failure, Stage
 
 
 class ShadowRunnerTests(unittest.TestCase):
@@ -30,6 +34,17 @@ class ShadowRunnerTests(unittest.TestCase):
                 patch.object(runner.subprocess, 'run', side_effect=fake):
             runner.run(self.binary, self.destination, prompt='untrusted diff data',
                        oauth_token='dummy-provider-token', runner_temp=self.root)
+
+    def test_generic_cli_failure_logs_type_not_exception_message(self):
+        out, err = io.StringIO(), io.StringIO()
+        args = ['run_claude_shadow', '--binary', str(self.binary), '--destination', str(self.destination)]
+        with patch.object(sys, 'argv', args), patch.dict(os.environ, {'RUNNER_TEMP': str(self.root)}), \
+                patch.object(runner, 'run', side_effect=OSError('private CLI details')) as run, \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(runner.main(), 1)
+            run.assert_called_once()
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(err.getvalue(), 'Shadow CLI failed closed: OSError\n')
 
     def test_environment_is_allowlisted_and_output_extracted(self):
         value = {'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 2,
@@ -98,10 +113,10 @@ class ShadowRunnerTests(unittest.TestCase):
             return SimpleNamespace(returncode=1)
         with self.assertRaises(ValueError):
             self.invoke(nonzero)
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.assertRaisesRegex(Failure, Stage.TIMEOUT.value):
             self.invoke(lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired('cli', 600)))
         self.binary.write_bytes(b'tampered')
-        with self.assertRaisesRegex(ValueError, 'checksum'):
+        with self.assertRaisesRegex(Failure, Stage.CLI_SETUP.value):
             self.invoke(nonzero)
         self.assertFalse(self.destination.exists())
         self.binary.write_bytes(b'fake pinned binary')
@@ -112,6 +127,35 @@ class ShadowRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'destination'):
             self.invoke(success)
         self.assertEqual(self.destination.read_text(), 'existing data')
+
+    def test_nonzero_cli_diagnostics_are_fixed_and_report_only_known_error_envelopes(self):
+        canary = 'NEVER-PUBLISH-DUMMY-PROVIDER-DETAIL'
+        auth = 'API Error: 401 ' + json.dumps({'type': 'error', 'error': {
+            'type': 'authentication_error', 'message': canary}})
+        tls = 'Unable to connect to API (UNABLE_TO_VERIFY_LEAF_SIGNATURE)'
+        for result, envelope, expected in (
+            (auth, {}, Stage.AUTH_REPORTED),
+            ('Failed to authenticate. API Error: 401 ' + canary, {}, Stage.AUTH_REPORTED),
+            ('Failed to authenticate. API Error: 401 ' + canary, {'terminal_reason': 'completed'}, Stage.CLI_FAILURE),
+            (auth.replace('401', '403').replace('authentication_error', 'permission_error'), {},
+             Stage.PERMISSION_REPORTED),
+            (auth.replace('authentication_error', 'unrelated_error'), {}, Stage.CLI_FAILURE),
+            (tls, {}, Stage.TLS_REPORTED),
+            (canary, {}, Stage.CLI_FAILURE),
+            (auth, {'is_error': False}, Stage.CLI_FAILURE),
+            (tls, {'type': 'not-a-cli-result'}, Stage.CLI_FAILURE),
+        ):
+            def fake(_cmd, **kwargs):
+                value = {'type': 'result', 'is_error': True, 'terminal_reason': 'api_error', 'result': result} | envelope
+                kwargs['stdout'].write(json.dumps(value).encode())
+                kwargs['stderr'].write((canary + ' '+ tls).encode())
+                return SimpleNamespace(returncode=1)
+
+            with self.subTest(expected=expected), self.assertRaises(Failure) as error:
+                self.invoke(fake)
+            self.assertIs(error.exception.stage, expected)
+            self.assertEqual(str(error.exception), expected.value)
+            self.assertFalse(self.destination.exists())
 
 
 if __name__ == '__main__':

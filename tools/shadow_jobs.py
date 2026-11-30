@@ -9,6 +9,7 @@ import tempfile
 
 from tools import shadow_artifact_binding as binding
 from tools.claude_shadow_workflow import prepare, validate
+from tools.shadow_diagnostics import Failure, Stage, phase
 from tools.shadow_native_tls import native_policy, run as native_run
 from tools.shadow_network_run import run as isolated_run, policy
 from tools.shadow_pilot_permit import ORIGIN, require_permit
@@ -92,9 +93,11 @@ def one_shot_review(directory, refetched_dir, binary, checked_in_policy, destina
         authorized = Path(temp) / 'provider.json'
         with authorized.open('xb') as output:
             output.write(binding.canonical({'version': PROVIDER_POLICY_VERSION, 'enabled': True, 'origin': ORIGIN}))
-        raw = native_run(binary, Path(__file__).resolve().parent, prompt,
-                         os.environ['CLAUDE_CODE_OAUTH_TOKEN'], authorized)
-    write_review(raw, destination)
+        with phase(Stage.CREDENTIAL):
+            token = os.environ['CLAUDE_CODE_OAUTH_TOKEN']
+        raw = native_run(binary, Path(__file__).resolve().parent, prompt, token, authorized)
+    with phase(Stage.RESULT):
+        write_review(raw, destination)
 
 
 def validate_result(directory, response_dir, refetched_dir, destination):
@@ -132,11 +135,15 @@ def main():
         elif args.mode == 'verify-activation':
             verify_activation(args.bundle, args.refetched_dir, args.policy)
         elif args.mode == 'one-shot-review':
-            one_shot_review(args.bundle, args.refetched_dir, args.binary, args.policy, args.destination)
+            with phase(Stage.ACTIVATION):
+                one_shot_review(args.bundle, args.refetched_dir, args.binary, args.policy, args.destination)
         elif args.mode in ('review', 'native-review'):
             review(args.bundle, args.binary, args.policy, args.destination, native=args.mode == 'native-review')
         else:
             validate_result(args.bundle, args.response_dir, args.refetched_dir, args.destination)
+    except Failure as exc:
+        print('Isolated shadow job failed closed:', exc.log_label, file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
         print('Isolated shadow job failed closed:', type(exc).__name__, file=sys.stderr)
         return 1

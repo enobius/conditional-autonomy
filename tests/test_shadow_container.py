@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import shadow_container as container
+from tools.shadow_diagnostics import Failure, PREFIX, Stage
 
 NAME = 'ca-shadow-' + 'f' * 32
 
@@ -72,23 +73,23 @@ class ContainerTests(unittest.TestCase):
                                                       'HOME': '/nonexistent', 'DOCKER_CONFIG': '/nonexistent'})
 
     def test_live_pipes_timeout_overflow_and_cleanup_confirmation(self):
-        for script, timeout, should_pass in [
-            ('print("ok")', 5, True),
-            ('import time; time.sleep(30)', 0.2, False),
-            ('import sys; sys.stdout.write("x" * 1100000)', 5, False),
-            ('import sys; sys.stderr.write("x" * 1100000)', 5, False),
+        for script, timeout, stage in [
+            ('print("ok")', 5, None),
+            ('import time; time.sleep(30)', 0.2, Stage.TIMEOUT),
+            ('import sys; sys.stdout.write("x" * 1100000)', 5, Stage.OUTPUT_LIMIT),
+            ('import sys; sys.stderr.write("x" * 1100000)', 5, Stage.OUTPUT_LIMIT),
         ]:
             with self.subTest(script=script), patch.object(container.subprocess, 'run',
                     return_value=SimpleNamespace(returncode=0, stderr=b'')) as cleanup:
-                if should_pass:
+                if stage is None:
                     self.assertEqual(container.collect([sys.executable, '-c', script], b'input', NAME,
                                                        timeout=timeout).strip(), b'ok')
                 else:
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(Failure, stage.value):
                         container.collect([sys.executable, '-c', script], b'input', NAME, timeout=timeout)
                 self.assertEqual(cleanup.call_args.args[0], ['docker', 'rm', '-f', NAME])
         with patch.object(container.subprocess, 'run', return_value=SimpleNamespace(returncode=1, stderr=b'daemon error')):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(Failure, Stage.CLEANUP.value):
                 container.collect([sys.executable, '-c', 'print("ok")'], b'input', NAME, timeout=5)
 
     def test_invalid_secret_encoding_never_writes_a_file(self):
@@ -101,3 +102,23 @@ class ContainerTests(unittest.TestCase):
                 with self.subTest(size=len(prompt), timeout=timeout), self.assertRaises(ValueError):
                     container.collect([], prompt, NAME, timeout=timeout)
             spawn.assert_not_called()
+
+    def test_real_pipes_only_forward_one_exact_native_failure_marker(self):
+        marker = (PREFIX + Stage.AUTH_REPORTED.value + '\n').encode('ascii')
+        host_only_marker = (PREFIX + Stage.CLEANUP.value + '\n').encode('ascii')
+        ordinary = b'private stdout goes nowhere'
+        for payload, expected, source in (
+            (marker, Stage.AUTH_REPORTED, 'reviewer-reported'),
+            (b'stderr canary\n' + marker, Stage.REVIEWER_EXIT, 'host-observed'),
+            (marker * 2, Stage.REVIEWER_EXIT, 'host-observed'),
+            (marker + b'x' * 300, Stage.REVIEWER_EXIT, 'host-observed'),
+            (host_only_marker, Stage.REVIEWER_EXIT, 'host-observed'),
+            (b'CLAUDE_SHADOW_DIAGNOSTIC=private-canary\n', Stage.REVIEWER_EXIT, 'host-observed'),
+        ):
+            script = f'import os; os.write(1, {ordinary!r}); os.write(2, {payload!r}); raise SystemExit(1)'
+            with self.subTest(expected=expected), patch.object(container.subprocess, 'run',
+                    return_value=SimpleNamespace(returncode=0, stderr=b'')), self.assertRaises(Failure) as error:
+                container.collect([sys.executable, '-c', script], b'dummy prompt', NAME, timeout=5,
+                                  native_diagnostics=True)
+            self.assertIs(error.exception.stage, expected)
+            self.assertEqual(error.exception.log_label, f'{source}: {expected.value}')

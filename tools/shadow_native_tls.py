@@ -10,6 +10,7 @@ import time
 import uuid
 
 from tools.shadow_container import IMAGE, collect, command, docker_env, secret_file
+from tools.shadow_diagnostics import Failure, Stage, phase
 from tools.shadow_native_tls_entry import FORBIDDEN, TOKEN_FILE
 from tools.shadow_native_tls_relay import ORIGIN
 from tools.shadow_network_run import execute, policy
@@ -62,9 +63,10 @@ def assert_reviewer(info, network):
 
 
 def remove(args, missing):
-    result = subprocess.run(['docker', *args], capture_output=True, env=docker_env(), timeout=20)
-    if result.returncode and missing not in result.stderr:
-        raise ValueError('native TLS cleanup was not confirmed')
+    with phase(Stage.CLEANUP):
+        result = subprocess.run(['docker', *args], capture_output=True, env=docker_env(), timeout=20)
+        if result.returncode and missing not in result.stderr:
+            raise Failure(Stage.CLEANUP)
 
 
 @contextmanager
@@ -102,18 +104,45 @@ def topology(tools, suffix):
             remove(['network', 'rm', front], b'not found')
 
 
+def relay_failure(suffix):
+    # These trusted relay events contain no traffic data. TCP forwarding is
+    # not proof of a completed TLS handshake or a provider HTTP response.
+    try:
+        events = set(execute(['logs', '--tail', '16', 'ca-shadow-tls-' + suffix]).splitlines())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if b'READY' not in events or b'TLS_STREAM' in events:
+        return None
+    if b'TLS_RELAY_CLOSED' in events:
+        return Stage.RELAY_CONNECTION
+    if b'TLS_PREFACE_REJECTED' in events:
+        return Stage.RELAY_PREFACE
+    return Stage.TLS_UNCONFIRMED
+
+
 def run(binary, tools, prompt, token, policy_path):
-    native_policy(policy_path)  # Must precede credential and Docker operations.
+    with phase(Stage.ACTIVATION):
+        native_policy(policy_path)  # Must precede credential and Docker operations.
     uid, gid = getattr(os, 'getuid', lambda: 0)(), getattr(os, 'getgid', lambda: 0)()
     if uid <= 0 or gid <= 0:
-        raise ValueError('native review requires a non-root Linux host user')
+        raise Failure(Stage.RUNNER_SETUP)
     suffix = uuid.uuid4().hex
     name = 'ca-shadow-' + suffix
-    with secret_file(token) as credential, topology(tools, suffix) as (network, relay_ip):
-        try:
-            args = reviewer_command(name, binary, tools, credential, network, relay_ip, uid, gid)
-            execute(args[1:])
-            assert_reviewer(json.loads(execute(['inspect', name]))[0], network)
-            return collect(['docker', 'start', '-a', '-i', name], prompt.encode('utf-8'), name)
-        finally:
-            remove(['rm', '-f', name], b'No such container')
+    with phase(Stage.CREDENTIAL), secret_file(token) as credential:
+        with phase(Stage.RELAY_SETUP), topology(tools, suffix) as (network, relay_ip):
+            try:
+                with phase(Stage.RUNNER_SETUP):
+                    args = reviewer_command(name, binary, tools, credential, network, relay_ip, uid, gid)
+                    execute(args[1:])
+                    assert_reviewer(json.loads(execute(['inspect', name]))[0], network)
+                    raw = prompt.encode('utf-8')
+                with phase(Stage.REVIEWER_EXIT):
+                    try:
+                        return collect(['docker', 'start', '-a', '-i', name], raw, name, native_diagnostics=True)
+                    except Failure as exc:
+                        if exc.stage in (Stage.REVIEWER_EXIT, Stage.CLI_FAILURE):
+                            if stage := relay_failure(suffix):
+                                raise Failure(stage) from None
+                        raise
+            finally:
+                remove(['rm', '-f', name], b'No such container')

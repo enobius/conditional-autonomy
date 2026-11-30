@@ -214,7 +214,7 @@ class ShadowWorkflowTests(unittest.TestCase):
         # This drift alarm is not a trusted check when PR code controls it.
         source = Path('tools/run_claude_shadow.py').read_text(encoding='utf-8')
         self.assertEqual(hashlib.sha256(source.encode('utf-8')).hexdigest(),
-                         '71f38ed25debc42f20639d5b92b91b22b474a50ccf5bd922c14351b7eb56702a')
+                         '8a4833407caebb12222f854a2949a74fc29bfff32416006e8b908fd3d3b366fb')
 
     def test_installer_source_is_review_pinned(self):
         # Drift alarm only: a PR that changes this test can defeat it. An
