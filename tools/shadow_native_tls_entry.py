@@ -2,12 +2,12 @@
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 
 from tools.run_claude_shadow import run
 from tools.shadow_artifact_binding import read_regular
+from tools.shadow_diagnostics import ENTRY_STAGES, PREFIX, Failure, Stage, phase
 
 TOKEN_FILE = '/run/shadow-provider.env'
 FORBIDDEN = {'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_WORKSPACE', 'GITHUB_OUTPUT',
@@ -26,18 +26,24 @@ def load_token(path):
 
 def main():
     try:
-        if FORBIDDEN.intersection(key.upper() for key in os.environ):
-            raise ValueError('unexpected credential or transport override in reviewer')
-        prompt = sys.stdin.buffer.read(100_001)
-        if not 0 < len(prompt) <= 100_000:
-            raise ValueError('invalid prompt size')
-        with tempfile.TemporaryDirectory(prefix='native-shadow-entry-', dir='/tmp') as directory:
-            destination = Path(directory) / 'result.json'
-            run('/cli/claude', destination, prompt=prompt.decode('utf-8'),
-                oauth_token=load_token(TOKEN_FILE), runner_temp=directory)
-            sys.stdout.buffer.write(read_regular(destination, 1_000_000))
-    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
-        print('Native shadow review failed:', type(exc).__name__, file=sys.stderr)
+        with phase(Stage.RUNNER_SETUP):
+            if FORBIDDEN.intersection(key.upper() for key in os.environ):
+                raise ValueError('unexpected credential or transport override in reviewer')
+            raw = sys.stdin.buffer.read(100_001)
+            if not 0 < len(raw) <= 100_000:
+                raise ValueError('invalid prompt size')
+            prompt = raw.decode('utf-8')
+            with phase(Stage.CREDENTIAL):
+                token = load_token(TOKEN_FILE)
+            with tempfile.TemporaryDirectory(prefix='native-shadow-entry-', dir='/tmp') as directory:
+                destination = Path(directory) / 'result.json'
+                with phase(Stage.CLI_FAILURE):
+                    run('/cli/claude', destination, prompt=prompt, oauth_token=token, runner_temp=directory)
+                with phase(Stage.RESULT):
+                    sys.stdout.buffer.write(read_regular(destination, 1_000_000))
+    except Failure as exc:
+        stage = exc.stage if exc.stage in ENTRY_STAGES else Stage.CLI_FAILURE
+        print(PREFIX + stage.value, file=sys.stderr)
         return 1
     return 0
 

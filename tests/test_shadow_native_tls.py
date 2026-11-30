@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 from tools import shadow_native_tls as native
 from tools import shadow_native_tls_entry as entry
 from tools import shadow_native_tls_relay as relay
+from tools.shadow_diagnostics import Failure, Stage, PREFIX
 from tools.shadow_native_tls_entry import TOKEN_FILE, load_token
 
 
@@ -99,7 +100,7 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                     patch.object(native.os, 'getuid', return_value=uid, create=True), \
                     patch.object(native.os, 'getgid', return_value=gid, create=True), \
                     patch.object(native, 'secret_file') as secret, patch.object(native, 'execute') as execute, \
-                    self.assertRaisesRegex(ValueError, 'non-root Linux'):
+                    self.assertRaisesRegex(Failure, Stage.RUNNER_SETUP.value):
                 native.run('unused', 'unused', 'prompt', 'dummy', 'unused')
             secret.assert_not_called()
             execute.assert_not_called()
@@ -135,10 +136,39 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), verdict)
                 else:
                     self.assertEqual(status, 1)
+                    self.assertEqual(errors.getvalue(), PREFIX + Stage.RUNNER_SETUP.value + '\n')
                     self.assertEqual(source.tell(), 0, 'rejected environment must stop before reading the prompt')
                     token.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(output.getvalue(), b'')
+
+    def test_native_entry_emits_only_fixed_credential_and_cli_failure_labels(self):
+        for token_error, expected in ((True, Stage.CREDENTIAL), (False, Stage.AUTH_REPORTED)):
+            errors = io.StringIO()
+            output = io.BytesIO()
+            streams = SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(b'dummy private prompt')),
+                                      stdout=SimpleNamespace(buffer=output), stderr=errors)
+            with self.subTest(stage=expected), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(entry, 'sys', streams), patch.object(entry, 'load_token', return_value='dummy',
+                    side_effect=ValueError('dummy credential details') if token_error else None), \
+                    tempfile.TemporaryDirectory() as directory, patch.object(entry, 'tempfile', SimpleNamespace(
+                    TemporaryDirectory=lambda **_: nullcontext(directory))), \
+                    patch.object(entry, 'run', side_effect=Failure(Stage.AUTH_REPORTED)) as run:
+                self.assertEqual(entry.main(), 1)
+                self.assertEqual(run.call_count, 0 if token_error else 1)
+            self.assertEqual(errors.getvalue(), PREFIX + expected.value + '\n')
+            self.assertEqual(output.getvalue(), b'')
+
+    def test_relay_diagnostics_dont_claim_http_or_tls_success_from_forwarding(self):
+        for lines, stage in (
+            (b'READY\n', Stage.TLS_UNCONFIRMED),
+            (b'READY\nTLS_PREFACE_REJECTED\n', Stage.RELAY_PREFACE),
+            (b'READY\nTLS_RELAY_CLOSED\n', Stage.RELAY_CONNECTION),
+            (b'READY\nTLS_STREAM\nTLS_RELAY_CLOSED\n', None),
+            (b'output from unavailable relay', None),
+        ):
+            with self.subTest(stage=stage), patch.object(native, 'execute', return_value=lines):
+                self.assertIs(native.relay_failure('a' * 32), stage)
 
     def test_topology_rejects_bridge_or_relay_drift_and_always_cleans_up(self):
         suffix = 'a' * 32
@@ -222,9 +252,9 @@ class NativeTLSBoundaryTests(unittest.TestCase):
                         patch.object(native.os, 'getuid', return_value=1001, create=True), \
                         patch.object(native.os, 'getgid', return_value=1002, create=True), \
                         patch.object(native, 'remove', side_effect=lambda *_: calls.append('reviewer-removed')), \
-                        patch.object(native, 'collect', side_effect=lambda *_: calls.append('collect') or b'{}'):
+                        patch.object(native, 'collect', side_effect=lambda *_, **__: calls.append('collect') or b'{}'):
                     if unexpected:
-                        with self.assertRaisesRegex(ValueError, 'unexpected network'):
+                        with self.assertRaisesRegex(Failure, Stage.RUNNER_SETUP.value):
                             native.run(file, Path('tools'), 'prompt', 'dummy-native-only', 'unused')
                     else:
                         self.assertEqual(native.run(file, Path('tools'), 'prompt', 'dummy-native-only', 'unused'), b'{}')

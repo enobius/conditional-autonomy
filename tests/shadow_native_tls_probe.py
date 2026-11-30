@@ -24,6 +24,7 @@ import uuid
 
 from tools import run_claude_shadow as runner
 from tools.shadow_container import IMAGE
+from tools.shadow_diagnostics import Failure, Stage
 from tools.shadow_native_tls import assert_private_bridge, reviewer_command
 from tools.shadow_native_tls_entry import TOKEN_FILE, load_token
 from tools.shadow_native_tls_relay import CONNECTIONS, ORIGIN
@@ -39,6 +40,7 @@ CLIENT_INPUT = b'Review the synthetic fixture: before -> after.'
 
 class SyntheticEndpoint(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    reject_auth = False
 
     def log_message(self, *_):
         pass  # Never log request lines, headers, or payloads.
@@ -68,6 +70,17 @@ class SyntheticEndpoint(http.server.BaseHTTPRequestHandler):
             print('FIXTURE_REJECTED_INPUT', flush=True)
             self.send_error(400)
             return
+        if self.reject_auth:
+            body = b'{"type":"error","error":{"type":"authentication_error","message":"dummy response canary"}}'
+            self.send_response(401)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+            print('SYNTHETIC_AUTH_REJECTED', flush=True)
+            return
         events = [
             ('message_start', {'type': 'message_start', 'message': {
                 'id': 'msg_stub', 'type': 'message', 'role': 'assistant', 'content': [],
@@ -93,7 +106,8 @@ class SyntheticEndpoint(http.server.BaseHTTPRequestHandler):
         print('SYNTHETIC_MODEL_REQUEST', flush=True)
 
 
-def endpoint():
+def endpoint(mode):
+    SyntheticEndpoint.reject_auth = mode == 'auth'
     server = http.server.ThreadingHTTPServer(('0.0.0.0', 8443), SyntheticEndpoint)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -103,7 +117,7 @@ def endpoint():
     server.serve_forever()
 
 
-def client(peer):
+def client(peer, mode):
     if FORBIDDEN_ENV & set(os.environ) or Path('/.git').exists() or Path('/sandbox/.git').exists():
         raise RuntimeError('unexpected credential or checkout in reviewer')
     if any(row.split()[1] == '00000000' for row in Path('/proc/net/route').read_text().splitlines()[1:]):
@@ -115,14 +129,15 @@ def client(peer):
         pass
     # Present the allowed SNI but use normal trust roots, not the fixture CA.
     # The relay accepts the hostname; the client must still reject the peer.
-    tls = ssl.create_default_context()
-    try:
-        with socket.create_connection((ORIGIN, 443), timeout=5) as raw:
-            with tls.wrap_socket(raw, server_hostname=ORIGIN):
-                raise RuntimeError('untrusted TLS identity was accepted')
-    except ssl.SSLCertVerificationError as error:
-        if error.verify_code not in (19, 20, 21):
-            raise RuntimeError('unexpected cause for untrusted CA rejection') from error
+    if mode == 'success':
+        tls = ssl.create_default_context()
+        try:
+            with socket.create_connection((ORIGIN, 443), timeout=5) as raw:
+                with tls.wrap_socket(raw, server_hostname=ORIGIN):
+                    raise RuntimeError('untrusted TLS identity was accepted')
+        except ssl.SSLCertVerificationError as error:
+            if error.verify_code not in (19, 20, 21):
+                raise RuntimeError('unexpected cause for untrusted CA rejection') from error
     token = load_token(TOKEN_FILE)
     if token != DUMMY:
         raise RuntimeError('only the fixed nonsecret dummy token is allowed')
@@ -135,7 +150,10 @@ def client(peer):
         # Only the test-only trust root is injected. The CLI and the normal
         # OAuth path are unmodified; there is no base URL/proxy override.
         log = Path(env['HOME']) / 'offline-cli-debug.log'
-        options = kwargs | {'timeout': 24, 'env': env | {'NODE_EXTRA_CA_CERTS': '/test-ca.pem'}}
+        fixture_env = env if mode == 'cert' else env | {'NODE_EXTRA_CA_CERTS': '/test-ca.pem'}
+        options = kwargs | {'timeout': 24, 'env': fixture_env}
+        if mode != 'success':
+            return run(argv, **options)
 
         def diagnose():
             if log.exists():
@@ -151,10 +169,21 @@ def client(peer):
             diagnose()
         return result
 
-    runner.subprocess = SimpleNamespace(run=run_with_fixture_ca)
+    runner.subprocess = SimpleNamespace(run=run_with_fixture_ca, TimeoutExpired=subprocess.TimeoutExpired)
     with tempfile.TemporaryDirectory() as temp:
         result = Path(temp) / 'result.json'
-        runner.run('/cli/claude', result, prompt=CLIENT_INPUT.decode(), oauth_token=token, runner_temp=temp)
+        try:
+            runner.run('/cli/claude', result, prompt=CLIENT_INPUT.decode(), oauth_token=token, runner_temp=temp)
+        except Failure as exc:
+            expected = {'auth': Stage.AUTH_REPORTED, 'cert': Stage.TLS_REPORTED}.get(mode)
+            # The pinned CLI can retry without emitting a final report. A
+            # timeout is not evidence of the root cause.
+            if expected is None or exc.stage not in (expected, Stage.TIMEOUT) or result.exists():
+                raise RuntimeError(f'unexpected isolated {mode} stage: {exc.stage.value}') from None
+            print(json.dumps({'native_cli': True, 'fixture_failure': exc.stage.value}))
+            return
+        if mode != 'success':
+            raise RuntimeError('fixture reviewer accepted a failed provider request')
         if json.loads(result.read_bytes()) != REVIEW:
             raise RuntimeError('unexpected synthetic verdict')
     print(json.dumps({'native_cli': True, 'synthetic_verdict': True, 'untrusted_ca_rejected': True,
@@ -232,7 +261,7 @@ def wait_ready(name):
     raise RuntimeError('isolated fixture did not become ready')
 
 
-def run_probe(binary=None):
+def run_probe(binary=None, *, mode='success'):
     root = Path(__file__).resolve().parents[1]
     binary = Path(binary) if binary is not None else root / 'work' / 'claude-linux-stub' / 'claude'
     with binary.open('rb') as source:
@@ -267,7 +296,7 @@ def run_probe(binary=None):
                 config = json.loads(docker('network', 'inspect', network))[0]
                 assert_private_bridge(config)
             create(receiver, back, probe, ['--network-alias', 'native-tls-endpoint', *mount(certs, '/endpoint')],
-                   '/probe.py', 'endpoint')
+                   '/probe.py', 'endpoint', mode)
             docker('start', receiver)
             wait_ready(receiver)
             create(bridge, front, mount(root / 'tools' / 'shadow_native_tls_relay.py', '/relay.py'),
@@ -291,7 +320,7 @@ def run_probe(binary=None):
             # entrypoint and disposable trust root differ from the live CLI job.
             pos = argv.index('--entrypoint')
             argv[pos:pos] = [*mount(Path(__file__).resolve(), '/probe.py'), *mount(ca, '/test-ca.pem')]
-            args = argv[:-2] + ['-B', '/probe.py', 'client', endpoint_ip]
+            args = argv[:-2] + ['-B', '/probe.py', 'client', endpoint_ip, mode]
             docker(*args[1:])
             client_info = get_info(reviewer)
             client_env = client_info['Config']['Env']
@@ -308,11 +337,15 @@ def run_probe(binary=None):
                 raise
             endpoint_log = docker('logs', receiver).splitlines()
             streams = docker('logs', bridge).splitlines().count('TLS_STREAM')
-            if endpoint_log.count('SYNTHETIC_MODEL_REQUEST') != 1 or not 2 <= streams <= CONNECTIONS:
+            expected_requests = int(mode == 'success')
+            if (endpoint_log.count('SYNTHETIC_MODEL_REQUEST') != expected_requests or
+                    not (2 if mode == 'success' else 1) <= streams <= CONNECTIONS or
+                    ('SYNTHETIC_AUTH_REJECTED' in endpoint_log) != (mode == 'auth')):
                 print(json.dumps({'endpoint_events': endpoint_log, 'tls_streams': streams}), file=sys.stderr)
                 raise RuntimeError('expected one verified model request and bounded TLS streams')
             print(json.dumps(evidence | {'encrypted_tls_passthrough': True, 'relay_has_no_token_or_key': True,
-                                        'tls_streams': streams, 'model_requests': 1, 'live_provider_requests': 0,
+                                        'tls_streams': streams, 'model_requests': expected_requests,
+                                        'live_provider_requests': 0,
                                         'other_fixture_requests_rejected': sum(
                                             line.startswith(('FIXTURE_REJECTED_', 'FIXTURE_UNEXPECTED_'))
                                             for line in endpoint_log)}))
@@ -329,9 +362,14 @@ if __name__ == '__main__':
             run_probe()
         case ['--binary', binary]:
             run_probe(binary)
-        case ['endpoint']:
-            endpoint()
-        case ['client', peer]:
-            client(peer)
+            for mode in ('auth', 'cert'):
+                run_probe(binary, mode=mode)
+        case ['--failures']:
+            for mode in ('auth', 'cert'):
+                run_probe(mode=mode)
+        case ['endpoint', mode]:
+            endpoint(mode)
+        case ['client', peer, mode]:
+            client(peer, mode)
         case _:
             raise SystemExit('invalid offline fixture mode')

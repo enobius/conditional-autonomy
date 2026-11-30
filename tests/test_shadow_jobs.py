@@ -1,9 +1,12 @@
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,6 +14,7 @@ from unittest.mock import patch
 
 from tools import run_claude_shadow as runner
 from tools import shadow_jobs as jobs
+from tools.shadow_diagnostics import Failure, Stage
 from tools.trusted_review_observer import GitHubObserver, ReadResponse, Repository
 
 
@@ -83,6 +87,18 @@ class ShadowJobTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 jobs.review(self.bundle, 'unused', policy, destination)
             self.assertEqual(isolated.call_count, 1)
+
+    def test_one_shot_command_logs_only_the_fixed_failure_label(self):
+        for error, expected in ((ValueError('private activation input'), Stage.ACTIVATION),
+                                (Failure(Stage.AUTH_REPORTED), Stage.AUTH_REPORTED),
+                                (Failure(Stage.TLS_REPORTED), Stage.TLS_REPORTED)):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(stage=expected), patch.object(sys, 'argv', ['shadow_jobs', 'one-shot-review',
+                    '--bundle', str(self.bundle)]), patch.object(jobs, 'one_shot_review', side_effect=error), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(jobs.main(), 1)
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual(err.getvalue(), f'Isolated shadow job failed closed: {expected.value}\n')
 
 
 @unittest.skipUnless(shutil.which('git'), 'Git required for the local PR fixture')
