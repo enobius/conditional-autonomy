@@ -1,9 +1,12 @@
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,6 +14,7 @@ from unittest.mock import patch
 
 from tools import run_claude_shadow as runner
 from tools import shadow_jobs as jobs
+from tools.shadow_diagnostics import Failure, PREFIX, Stage, entry_failure
 from tools.trusted_review_observer import GitHubObserver, ReadResponse, Repository
 
 
@@ -83,6 +87,30 @@ class ShadowJobTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 jobs.review(self.bundle, 'unused', policy, destination)
             self.assertEqual(isolated.call_count, 1)
+
+    def test_one_shot_command_logs_only_the_fixed_failure_label(self):
+        timeout_marker = (PREFIX + Stage.TIMEOUT.value + '\n').encode('ascii')
+        for error, expected in (
+            (ValueError('private activation input'), 'host-observed: activation-or-input'),
+            (Failure(Stage.TIMEOUT), 'host-observed: reviewer-timeout'),
+            (entry_failure(timeout_marker), 'reviewer-reported: reviewer-timeout'),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(stage=expected), patch.object(sys, 'argv', ['shadow_jobs', 'one-shot-review',
+                    '--bundle', str(self.bundle)]), patch.object(jobs, 'one_shot_review', side_effect=error), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(jobs.main(), 1)
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual(err.getvalue(), f'Isolated shadow job failed closed: {expected}\n')
+
+    def test_generic_job_failure_logs_type_not_exception_message(self):
+        out, err = io.StringIO(), io.StringIO()
+        args = ['shadow_jobs', 'verify', '--bundle', str(self.bundle)]
+        with patch.object(sys, 'argv', args), patch.object(jobs, 'verify_input',
+                side_effect=ValueError('private verification details')), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(jobs.main(), 1)
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(err.getvalue(), 'Isolated shadow job failed closed: ValueError\n')
 
 
 @unittest.skipUnless(shutil.which('git'), 'Git required for the local PR fixture')

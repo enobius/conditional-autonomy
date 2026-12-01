@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 
+from tools.shadow_diagnostics import Failure, Stage, entry_failure, phase
+
 IMAGE = 'python@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39'
 MAX_BYTES = 1_000_000
 
@@ -86,7 +88,7 @@ def proxied_command(name, binary, tools, credential_file, network):
     return args
 
 
-def collect(args, prompt, name, *, timeout=600):
+def collect(args, prompt, name, *, timeout=600, native_diagnostics=False):
     """Bound both pipes while running; force-remove the entire container."""
     if not re.fullmatch('ca-shadow-[0-9a-f]{32}', name):
         raise ValueError('invalid private container name')
@@ -95,6 +97,8 @@ def collect(args, prompt, name, *, timeout=600):
     overflow = threading.Event()
     lock = threading.Lock()
     stdout = bytearray()
+    stderr = bytearray()
+    diagnostic_limit = 256
     total = 0
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=docker_env())
@@ -111,6 +115,8 @@ def collect(args, prompt, name, *, timeout=600):
                     overflow.set()
                 elif retain:
                     stdout.extend(data)
+                elif native_diagnostics and len(stderr) <= diagnostic_limit:
+                    stderr.extend(data[:diagnostic_limit + 1 - len(stderr)])
 
     def feed():
         try:
@@ -122,37 +128,45 @@ def collect(args, prompt, name, *, timeout=600):
     workers = [threading.Thread(target=drain, args=(proc.stdout, True), daemon=True),
                threading.Thread(target=drain, args=(proc.stderr, False), daemon=True),
                threading.Thread(target=feed, daemon=True)]
-    failed = False
+    expired = False
     cleanup_ok = False
     try:
         for worker in workers:
             worker.start()
         deadline = time.monotonic() + timeout
         while proc.poll() is None:
-            if overflow.is_set() or time.monotonic() >= deadline:
-                failed = True
+            if overflow.is_set():
+                break
+            if time.monotonic() >= deadline:
+                expired = True
                 break
             time.sleep(0.05)
     finally:
         # Exact generated target only; never enumerate or remove other containers.
-        try:
-            removal = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                     env=docker_env(), timeout=20)
-            # --rm may have removed a normally completed container already.
-            cleanup_ok = removal.returncode == 0 or b'No such container' in removal.stderr
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=5)
-            for worker in workers:
-                if worker.ident is not None:
-                    worker.join(timeout=2)
-            proc.stdin.close()
-            proc.stdout.close()
-            proc.stderr.close()
-    if (failed or overflow.is_set() or proc.returncode != 0 or not cleanup_ok or
-            any(worker.is_alive() for worker in workers)):
-        raise ValueError('isolated review failed, exceeded bounds, or cleanup was not confirmed')
+        with phase(Stage.CLEANUP):
+            try:
+                removal = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                         env=docker_env(), timeout=20)
+                # --rm may have removed a normally completed container already.
+                cleanup_ok = removal.returncode == 0 or b'No such container' in removal.stderr
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+                for worker in workers:
+                    if worker.ident is not None:
+                        worker.join(timeout=2)
+                proc.stdin.close()
+                proc.stdout.close()
+                proc.stderr.close()
+    if not cleanup_ok or any(worker.is_alive() for worker in workers):
+        raise Failure(Stage.CLEANUP)
+    if overflow.is_set():
+        raise Failure(Stage.OUTPUT_LIMIT)
+    if expired:
+        raise Failure(Stage.TIMEOUT)
+    if proc.returncode != 0:
+        raise entry_failure(stderr) if native_diagnostics else Failure(Stage.REVIEWER_EXIT)
     return bytes(stdout)
 
 
