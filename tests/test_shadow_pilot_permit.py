@@ -21,9 +21,8 @@ from tools import shadow_native_tls as native
 from tools import shadow_pilot_permit as gate
 from tools.shadow_diagnostics import Failure, Stage
 from tools.shadow_native_tls_entry import load_token
-import yaml
 from tests import run_hosted_credential_probe as required_probe
-from tests.test_claude_shadow_workflow import UniqueBaseLoader
+from tests.test_claude_shadow_workflow import UniqueBaseLoader, yaml
 
 DIFF = b'''diff --git a/pilot-fixtures/synthetic-review.txt b/pilot-fixtures/synthetic-review.txt
 new file mode 100644
