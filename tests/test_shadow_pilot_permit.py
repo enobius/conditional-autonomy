@@ -1,5 +1,5 @@
 """No-network tests for the one-run approval before the protected OAuth step."""
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import io
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,10 @@ from unittest.mock import patch
 
 from tools import shadow_artifact_binding as binding
 from tools import shadow_jobs as jobs
+from tools import shadow_native_tls as native
 from tools import shadow_pilot_permit as gate
+from tools.shadow_diagnostics import Failure, Stage
+from tools.shadow_native_tls_entry import load_token
 import yaml
 from tests.test_claude_shadow_workflow import UniqueBaseLoader
 
@@ -226,6 +230,54 @@ class OneShotActivationTests(unittest.TestCase):
 
     def review(self):
         jobs.one_shot_review(self.bundle, self.fresh, 'dummy-cli', self.baseline, self.destination)
+
+    @unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'getuid', lambda: 0)() != 0,
+                         'real staging requires a non-root Linux runner')
+    def test_real_one_shot_credential_staging_without_provider(self):
+        dummy = 'sk-ant-oat01-dummy-fixture_only.0'
+        original_secret_file = native.secret_file
+
+        for case, credential, expected in (
+            ('missing', {}, Stage.CREDENTIAL),
+            ('empty', {'CLAUDE_CODE_OAUTH_TOKEN': ''}, Stage.CREDENTIAL),
+            ('trailing newline', {'CLAUDE_CODE_OAUTH_TOKEN': dummy + '\n'}, Stage.CREDENTIAL),
+            ('valid dummy', {'CLAUDE_CODE_OAUTH_TOKEN': dummy}, Stage.RELAY_SETUP),
+        ):
+            staged = []
+
+            @contextmanager
+            def capture_staging(token):
+                with original_secret_file(token) as path:
+                    staged.append(path)
+                    info = path.lstat()
+                    self.assertEqual(path.parent.parent, Path('/dev/shm'))
+                    self.assertEqual(info.st_uid, os.getuid())
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                    self.assertTrue(load_token(path) == dummy, 'dummy value did not survive staging')
+                    yield path
+
+            # This is the first step capable of starting a relay. Stop here,
+            # before Docker, DNS or any provider connection can be attempted.
+            def stop_before_relay(_tools, _suffix):
+                self.assertEqual(len(staged), 1)
+                self.assertTrue(staged[0].is_file())
+                raise Failure(Stage.RELAY_SETUP)
+
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as runner_temp, \
+                    patch.dict(os.environ, dict(os.environ) | credential | {'RUNNER_TEMP': runner_temp}, clear=True), \
+                    patch.object(native, 'secret_file', side_effect=capture_staging), \
+                    patch.object(native, 'topology', side_effect=stop_before_relay) as relay, \
+                    patch.object(native, 'execute') as docker, patch.object(native, 'collect') as launch:
+                with self.assertRaises(Failure) as error:
+                    self.review()
+                self.assertIs(error.exception.stage, expected)
+                self.assertFalse(error.exception.reviewer_reported)
+                self.assertEqual(relay.call_count, int(case == 'valid dummy'))
+                self.assertEqual(len(staged), relay.call_count)
+                self.assertTrue(all(not path.parent.exists() for path in staged))
+                docker.assert_not_called()
+                launch.assert_not_called()
+                self.assertFalse(self.destination.exists())
 
     def test_exact_armed_permitted_fresh_attempt_gets_only_a_temporary_policy(self):
         policies = []
