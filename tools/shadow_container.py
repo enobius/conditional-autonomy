@@ -21,8 +21,10 @@ MAX_BYTES = 1_000_000
 
 @contextmanager
 def secret_file(token):
+    if token is None or (isinstance(token, str) and not token):
+        raise Failure(Stage.CREDENTIAL_MISSING)
     if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,4096}', token):
-        raise ValueError('invalid provider credential encoding')
+        raise Failure(Stage.CREDENTIAL_FORMAT)
     # This file is tmpfs-backed, but env-file consumers persist values in Docker
     # configuration. The isolated path instead mounts it in the proxy only.
     if os.name != 'posix' or not Path('/proc/mounts').exists():

@@ -128,7 +128,7 @@ def run(binary, tools, prompt, token, policy_path):
         raise Failure(Stage.RUNNER_SETUP)
     suffix = uuid.uuid4().hex
     name = 'ca-shadow-' + suffix
-    with phase(Stage.CREDENTIAL), secret_file(token) as credential:
+    with phase(Stage.CREDENTIAL_STAGING), secret_file(token) as credential:
         with phase(Stage.RELAY_SETUP), topology(tools, suffix) as (network, relay_ip):
             try:
                 with phase(Stage.RUNNER_SETUP):
