@@ -22,6 +22,7 @@ from tools import shadow_pilot_permit as gate
 from tools.shadow_diagnostics import Failure, Stage
 from tools.shadow_native_tls_entry import load_token
 import yaml
+from tests import run_hosted_credential_probe as required_probe
 from tests.test_claude_shadow_workflow import UniqueBaseLoader
 
 DIFF = b'''diff --git a/pilot-fixtures/synthetic-review.txt b/pilot-fixtures/synthetic-review.txt
@@ -48,6 +49,38 @@ SNAPSHOT = {'baseRefName': 'main', 'baseRefOid': BASE, 'headRefOid': HEAD, 'merg
 PERMIT = {'version': 'shadow-pro-pilot-permit-1', 'origin': 'api.anthropic.com', 'run_id': '12345',
           'run_attempt': '1', 'pr_number': '53', 'base_sha': BASE, 'head_sha': HEAD,
           'diff_sha256': binding.digest(DIFF), 'expires_at': '2026-11-25T17:20:00Z'}
+
+
+class RequiredHostedProbeTests(unittest.TestCase):
+    def test_guard_requires_one_unskipped_success(self):
+        def passed():
+            pass
+
+        def skipped():
+            raise unittest.SkipTest('synthetic unsupported runner')
+
+        def failed():
+            raise AssertionError('synthetic staging failure')
+
+        class ExpectedFailure(unittest.TestCase):
+            @unittest.expectedFailure
+            def test_probe(self):
+                failed()
+
+        for case, suite, expected in (
+            ('passed', [unittest.FunctionTestCase(passed)], 0),
+            ('skipped', [unittest.FunctionTestCase(skipped)], 1),
+            ('failed', [unittest.FunctionTestCase(failed)], 1),
+            ('expected failure', [ExpectedFailure('test_probe')], 1),
+            ('not discovered', [], 1),
+            ('more than one', [unittest.FunctionTestCase(passed), unittest.FunctionTestCase(passed)], 1),
+        ):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()), \
+                    patch.object(unittest.defaultTestLoader, 'loadTestsFromName',
+                                 return_value=unittest.TestSuite(suite)) as discover:
+                self.assertEqual(required_probe.main(), expected)
+            discover.assert_called_once_with('tests.test_shadow_pilot_permit.OneShotActivationTests.'
+                                             'test_real_one_shot_credential_staging_without_provider')
 
 
 class PilotPermitTests(unittest.TestCase):
