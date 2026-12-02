@@ -1,5 +1,5 @@
 """No-network tests for the one-run approval before the protected OAuth step."""
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import io
@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import shadow_artifact_binding as binding
+from tools import shadow_container as container
 from tools import shadow_jobs as jobs
 from tools import shadow_native_tls as native
 from tools import shadow_pilot_permit as gate
@@ -231,6 +232,16 @@ class OneShotActivationTests(unittest.TestCase):
     def review(self):
         jobs.one_shot_review(self.bundle, self.fresh, 'dummy-cli', self.baseline, self.destination)
 
+    def test_one_shot_rejects_missing_or_empty_credential_before_native_setup(self):
+        for credential in ({}, {'CLAUDE_CODE_OAUTH_TOKEN': ''}):
+            with self.subTest(is_empty=bool(credential)), tempfile.TemporaryDirectory(dir=self.root) as runner_temp, \
+                    patch.dict(os.environ, credential | {'RUNNER_TEMP': runner_temp}), \
+                    patch.object(jobs, 'native_run') as launch, self.assertRaises(Failure) as error:
+                self.review()
+            self.assertEqual(error.exception.log_label, 'host-observed: credential-input-missing')
+            launch.assert_not_called()
+            self.assertFalse(self.destination.exists())
+
     @unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'getuid', lambda: 0)() != 0,
                          'real staging requires a non-root Linux runner')
     def test_real_one_shot_credential_staging_without_provider(self):
@@ -238,16 +249,24 @@ class OneShotActivationTests(unittest.TestCase):
         original_secret_file = native.secret_file
 
         for case, credential, expected in (
-            ('missing', {}, Stage.CREDENTIAL),
-            ('empty', {'CLAUDE_CODE_OAUTH_TOKEN': ''}, Stage.CREDENTIAL),
-            ('trailing newline', {'CLAUDE_CODE_OAUTH_TOKEN': dummy + '\n'}, Stage.CREDENTIAL),
+            ('missing', {}, Stage.CREDENTIAL_MISSING),
+            ('empty', {'CLAUDE_CODE_OAUTH_TOKEN': ''}, Stage.CREDENTIAL_MISSING),
+            ('trailing newline', {'CLAUDE_CODE_OAUTH_TOKEN': dummy + '\n'}, Stage.CREDENTIAL_FORMAT),
+            ('file I/O failure', {'CLAUDE_CODE_OAUTH_TOKEN': dummy}, Stage.CREDENTIAL_STAGING),
             ('valid dummy', {'CLAUDE_CODE_OAUTH_TOKEN': dummy}, Stage.RELAY_SETUP),
         ):
             staged = []
+            failed = []
+
+            def reject_open(path, *_args, **_kwargs):
+                failed.append(Path(path))
+                raise OSError('private dummy file-error canary')
 
             @contextmanager
             def capture_staging(token):
-                with original_secret_file(token) as path:
+                io_failure = (patch.object(container, 'open', side_effect=reject_open, create=True)
+                              if case == 'file I/O failure' else nullcontext())
+                with io_failure, original_secret_file(token) as path:
                     staged.append(path)
                     info = path.lstat()
                     self.assertEqual(path.parent.parent, Path('/dev/shm'))
@@ -271,10 +290,11 @@ class OneShotActivationTests(unittest.TestCase):
                 with self.assertRaises(Failure) as error:
                     self.review()
                 self.assertIs(error.exception.stage, expected)
-                self.assertFalse(error.exception.reviewer_reported)
+                self.assertEqual(error.exception.log_label, f'host-observed: {expected.value}')
                 self.assertEqual(relay.call_count, int(case == 'valid dummy'))
                 self.assertEqual(len(staged), relay.call_count)
-                self.assertTrue(all(not path.parent.exists() for path in staged))
+                self.assertEqual(len(failed), int(case == 'file I/O failure'))
+                self.assertTrue(all(not path.parent.exists() for path in staged + failed))
                 docker.assert_not_called()
                 launch.assert_not_called()
                 self.assertFalse(self.destination.exists())
