@@ -1,5 +1,5 @@
 """No-network tests for the one-run approval before the protected OAuth step."""
-from contextlib import redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import io
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,10 +15,14 @@ import unittest
 from unittest.mock import patch
 
 from tools import shadow_artifact_binding as binding
+from tools import shadow_container as container
 from tools import shadow_jobs as jobs
+from tools import shadow_native_tls as native
 from tools import shadow_pilot_permit as gate
-import yaml
-from tests.test_claude_shadow_workflow import UniqueBaseLoader
+from tools.shadow_diagnostics import Failure, Stage
+from tools.shadow_native_tls_entry import load_token
+from tests import run_hosted_credential_probe as required_probe
+from tests.test_claude_shadow_workflow import UniqueBaseLoader, yaml
 
 DIFF = b'''diff --git a/pilot-fixtures/synthetic-review.txt b/pilot-fixtures/synthetic-review.txt
 new file mode 100644
@@ -43,6 +48,38 @@ SNAPSHOT = {'baseRefName': 'main', 'baseRefOid': BASE, 'headRefOid': HEAD, 'merg
 PERMIT = {'version': 'shadow-pro-pilot-permit-1', 'origin': 'api.anthropic.com', 'run_id': '12345',
           'run_attempt': '1', 'pr_number': '53', 'base_sha': BASE, 'head_sha': HEAD,
           'diff_sha256': binding.digest(DIFF), 'expires_at': '2026-11-25T17:20:00Z'}
+
+
+class RequiredHostedProbeTests(unittest.TestCase):
+    def test_guard_requires_one_unskipped_success(self):
+        def passed():
+            pass
+
+        def skipped():
+            raise unittest.SkipTest('synthetic unsupported runner')
+
+        def failed():
+            raise AssertionError('synthetic staging failure')
+
+        class ExpectedFailure(unittest.TestCase):
+            @unittest.expectedFailure
+            def test_probe(self):
+                failed()
+
+        for case, suite, expected in (
+            ('passed', [unittest.FunctionTestCase(passed)], 0),
+            ('skipped', [unittest.FunctionTestCase(skipped)], 1),
+            ('failed', [unittest.FunctionTestCase(failed)], 1),
+            ('expected failure', [ExpectedFailure('test_probe')], 1),
+            ('not discovered', [], 1),
+            ('more than one', [unittest.FunctionTestCase(passed), unittest.FunctionTestCase(passed)], 1),
+        ):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()), \
+                    patch.object(unittest.defaultTestLoader, 'loadTestsFromName',
+                                 return_value=unittest.TestSuite(suite)) as discover:
+                self.assertEqual(required_probe.main(), expected)
+            discover.assert_called_once_with('tests.test_shadow_pilot_permit.OneShotActivationTests.'
+                                             'test_real_one_shot_credential_staging_without_provider')
 
 
 class PilotPermitTests(unittest.TestCase):
@@ -226,6 +263,73 @@ class OneShotActivationTests(unittest.TestCase):
 
     def review(self):
         jobs.one_shot_review(self.bundle, self.fresh, 'dummy-cli', self.baseline, self.destination)
+
+    def test_one_shot_rejects_missing_or_empty_credential_before_native_setup(self):
+        for credential in ({}, {'CLAUDE_CODE_OAUTH_TOKEN': ''}):
+            with self.subTest(is_empty=bool(credential)), tempfile.TemporaryDirectory(dir=self.root) as runner_temp, \
+                    patch.dict(os.environ, credential | {'RUNNER_TEMP': runner_temp}), \
+                    patch.object(jobs, 'native_run') as launch, self.assertRaises(Failure) as error:
+                self.review()
+            self.assertEqual(error.exception.log_label, 'host-observed: credential-input-missing')
+            launch.assert_not_called()
+            self.assertFalse(self.destination.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'getuid', lambda: 0)() != 0,
+                         'real staging requires a non-root Linux runner')
+    def test_real_one_shot_credential_staging_without_provider(self):
+        dummy = 'sk-ant-oat01-dummy-fixture_only.0'
+        original_secret_file = native.secret_file
+
+        for case, credential, expected in (
+            ('missing', {}, Stage.CREDENTIAL_MISSING),
+            ('empty', {'CLAUDE_CODE_OAUTH_TOKEN': ''}, Stage.CREDENTIAL_MISSING),
+            ('trailing newline', {'CLAUDE_CODE_OAUTH_TOKEN': dummy + '\n'}, Stage.CREDENTIAL_FORMAT),
+            ('file I/O failure', {'CLAUDE_CODE_OAUTH_TOKEN': dummy}, Stage.CREDENTIAL_STAGING),
+            ('valid dummy', {'CLAUDE_CODE_OAUTH_TOKEN': dummy}, Stage.RELAY_SETUP),
+        ):
+            staged = []
+            failed = []
+
+            def reject_open(path, *_args, **_kwargs):
+                failed.append(Path(path))
+                raise OSError('private dummy file-error canary')
+
+            @contextmanager
+            def capture_staging(token):
+                io_failure = (patch.object(container, 'open', side_effect=reject_open, create=True)
+                              if case == 'file I/O failure' else nullcontext())
+                with io_failure, original_secret_file(token) as path:
+                    staged.append(path)
+                    info = path.lstat()
+                    self.assertEqual(path.parent.parent, Path('/dev/shm'))
+                    self.assertEqual(info.st_uid, os.getuid())
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                    self.assertTrue(load_token(path) == dummy, 'dummy value did not survive staging')
+                    yield path
+
+            # This is the first step capable of starting a relay. Stop here,
+            # before Docker, DNS or any provider connection can be attempted.
+            def stop_before_relay(_tools, _suffix):
+                self.assertEqual(len(staged), 1)
+                self.assertTrue(staged[0].is_file())
+                raise Failure(Stage.RELAY_SETUP)
+
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as runner_temp, \
+                    patch.dict(os.environ, dict(os.environ) | credential | {'RUNNER_TEMP': runner_temp}, clear=True), \
+                    patch.object(native, 'secret_file', side_effect=capture_staging), \
+                    patch.object(native, 'topology', side_effect=stop_before_relay) as relay, \
+                    patch.object(native, 'execute') as docker, patch.object(native, 'collect') as launch:
+                with self.assertRaises(Failure) as error:
+                    self.review()
+                self.assertIs(error.exception.stage, expected)
+                self.assertEqual(error.exception.log_label, f'host-observed: {expected.value}')
+                self.assertEqual(relay.call_count, int(case == 'valid dummy'))
+                self.assertEqual(len(staged), relay.call_count)
+                self.assertEqual(len(failed), int(case == 'file I/O failure'))
+                self.assertTrue(all(not path.parent.exists() for path in staged + failed))
+                docker.assert_not_called()
+                launch.assert_not_called()
+                self.assertFalse(self.destination.exists())
 
     def test_exact_armed_permitted_fresh_attempt_gets_only_a_temporary_policy(self):
         policies = []

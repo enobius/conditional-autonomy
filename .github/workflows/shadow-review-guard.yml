@@ -46,3 +46,5 @@ jobs:
           tests.test_shadow_egress_proxy
           tests.test_shadow_isolated_workflow tests.test_shadow_jobs tests.test_shadow_network_run
           tests.test_shadow_result_download tests.test_shadow_native_tls tests.test_shadow_pilot_permit
+      - name: Require hosted credential staging test to pass
+        run: python -m tests.run_hosted_credential_probe

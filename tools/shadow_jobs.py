@@ -93,8 +93,10 @@ def one_shot_review(directory, refetched_dir, binary, checked_in_policy, destina
         authorized = Path(temp) / 'provider.json'
         with authorized.open('xb') as output:
             output.write(binding.canonical({'version': PROVIDER_POLICY_VERSION, 'enabled': True, 'origin': ORIGIN}))
-        with phase(Stage.CREDENTIAL):
-            token = os.environ['CLAUDE_CODE_OAUTH_TOKEN']
+        # In GitHub Actions, an unset secret and an empty value both resolve to no input.
+        token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
+        if not token:
+            raise Failure(Stage.CREDENTIAL_MISSING)
         raw = native_run(binary, Path(__file__).resolve().parent, prompt, token, authorized)
     with phase(Stage.RESULT):
         write_review(raw, destination)

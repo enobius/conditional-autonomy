@@ -130,7 +130,7 @@ def assert_guard_keys(test, workflow):
     test.assertEqual(set(workflow['jobs']), {'shadow-review-guard'})
     job = workflow['jobs']['shadow-review-guard']
     test.assertEqual(set(job), {'name', 'runs-on', 'timeout-minutes', 'steps'})
-    test.assertEqual(len(job['steps']), 5)
+    test.assertEqual(len(job['steps']), 6)
     for index, step in enumerate(job['steps']):
         test.assertEqual(set(step), {'name', 'uses', 'with'} if index < 2 else {'name', 'run'})
 
@@ -245,7 +245,8 @@ class ShadowWorkflowTests(unittest.TestCase):
         self.assertEqual(set(job), {'name', 'runs-on', 'timeout-minutes', 'steps'})
         steps = job['steps']
         self.assertEqual([step['name'] for step in steps], ['Check out proposed code', 'Set up Python',
-                         'Install test validators', 'Verify locked shadow runtime wheels', 'Run shadow guard tests'])
+                         'Install test validators', 'Verify locked shadow runtime wheels', 'Run shadow guard tests',
+                         'Require hosted credential staging test to pass'])
         self.assertEqual(steps[0]['uses'], 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262')
         self.assertEqual(steps[0]['with'], {'persist-credentials': 'false'})
         self.assertEqual(steps[1]['uses'], 'actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065')
@@ -253,6 +254,7 @@ class ShadowWorkflowTests(unittest.TestCase):
         self.assertEqual(steps[2]['run'], 'python -m pip install --target architecture/schemas/.vendor -r architecture/schemas/requirements-schema.txt -r architecture/schemas/requirements-test.txt')
         self.assertEqual(steps[3]['run'], 'python -m pip install --require-hashes --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.11 --implementation cp --abi cp311 --target "$RUNNER_TEMP/shadow-lock" -r architecture/schemas/requirements-shadow-runtime.lock')
         self.assertEqual(steps[4]['run'], 'python -m unittest tests.test_claude_shadow_workflow tests.test_fetch_shadow_pr tests.test_review_verdict tests.test_review_shadow tests.test_install_claude_shadow tests.test_run_claude_shadow tests.test_shadow_tool_evidence tests.test_shadow_artifact_binding tests.test_shadow_container tests.test_shadow_egress_proxy tests.test_shadow_isolated_workflow tests.test_shadow_jobs tests.test_shadow_network_run tests.test_shadow_result_download tests.test_shadow_native_tls tests.test_shadow_pilot_permit')
+        self.assertEqual(steps[5]['run'], 'python -m tests.run_hosted_credential_probe')
 
     def test_runtime_gates_do_not_restore_or_use_pip_caches(self):
         for path in ('.github/workflows/runtime-invariant-gate.yml', '.github/workflows/stage1-exit-gate.yml',

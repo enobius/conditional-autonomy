@@ -93,10 +93,15 @@ class ContainerTests(unittest.TestCase):
                 container.collect([sys.executable, '-c', 'print("ok")'], b'input', NAME, timeout=5)
 
     def test_invalid_secret_encoding_never_writes_a_file(self):
-        for token in ('', 'secret\nGH_TOKEN=oops', 'bad token', 'x' * 4097):
-            with self.subTest(token=token[:20]), self.assertRaises(ValueError):
+        for token, expected in ((None, Stage.CREDENTIAL_MISSING), ('', Stage.CREDENTIAL_MISSING),
+                                ('secret\nGH_TOKEN=oops', Stage.CREDENTIAL_FORMAT),
+                                ('bad token', Stage.CREDENTIAL_FORMAT), ('x' * 4097, Stage.CREDENTIAL_FORMAT)):
+            with self.subTest(expected=expected), patch.object(container.tempfile, 'TemporaryDirectory') as staging, \
+                    self.assertRaises(Failure) as error:
                 with container.secret_file(token):
                     self.fail('invalid credential accepted')
+            self.assertIs(error.exception.stage, expected)
+            staging.assert_not_called()
         with patch.object(container.subprocess, 'Popen') as spawn:
             for prompt, timeout in [(b'', 10), (b'x' * 100001, 10), (b'x', 0), (b'x', 601)]:
                 with self.subTest(size=len(prompt), timeout=timeout), self.assertRaises(ValueError):
@@ -122,3 +127,10 @@ class ContainerTests(unittest.TestCase):
                                   native_diagnostics=True)
             self.assertIs(error.exception.stage, expected)
             self.assertEqual(error.exception.log_label, f'{source}: {expected.value}')
+
+    def test_host_only_credential_labels_cannot_be_relayed_from_the_container(self):
+        for stage in (Stage.CREDENTIAL_MISSING, Stage.CREDENTIAL_FORMAT, Stage.CREDENTIAL_STAGING):
+            with self.subTest(stage=stage):
+                marker = (PREFIX + stage.value + '\n').encode('ascii')
+                error = container.entry_failure(marker)
+                self.assertEqual(error.log_label, 'host-observed: reviewer-exit-unclassified')
