@@ -38,9 +38,46 @@
       }
     ],
     "github_approval_submitted": false,
-    "independent_review_gate": {"ticket": "S2-CR-01", "status": "independent-review-revision-required", "proposal": "outputs/S2_CR_01_Contract_DRAFT.md", "owner_approval": {"date": "2026-11-05", "quote": "I approve the 4 items", "items": ["verdict outcomes", "severity rubric", "two-round repair cap", "calibration criteria"]}, "reviewer_provider": "Anthropic Claude Opus 5.5", "reviewer_model_id": "claude-opus-5-5", "model_selection_quote": "ok i agree", "publisher": "dedicated GitHub App; not installed", "required_check_active": false, "implementation_authorized": true, "credential_and_paid_execution_authorized": false, "shadow_workflow": "draft PR 39; disabled pending CLI compatibility and independent review", "reviewed_head": "6c6804146cfd7b941700ef6e42d877a37b93c90d", "secret_removal": "owner-reported; not independently verified"},
+    "independent_review_gate": {
+      "ticket": "S2-CR-01",
+      "status": "one-run-advisory-passed-automation-deferred",
+      "proposal": "outputs/S2_CR_01_Contract_DRAFT.md",
+      "owner_approval": {"date": "2026-11-05", "quote": "I approve the 4 items", "items": ["verdict outcomes", "severity rubric", "two-round repair cap", "calibration criteria"]},
+      "reviewer_provider": "Anthropic Claude Opus 5.5",
+      "reviewer_model_id": "claude-opus-5-5",
+      "model_selection_quote": "ok i agree",
+      "publisher": "dedicated GitHub App; not installed",
+      "required_check_active": false,
+      "implementation_authorized": true,
+      "credential_and_paid_execution_authorized": false,
+      "shadow_workflow": "owner-armed one-shot only; currently disarmed; no unattended or required review enabled",
+      "historical_pr39_reviewed_head": "6c6804146cfd7b941700ef6e42d877a37b93c90d",
+      "last_advisory_rehearsal": {
+        "run_url": "https://github.com/enobius/conditional-autonomy/actions/runs/47015207161",
+        "attempt": 1,
+        "fixture_pr": 53,
+        "base_sha": "d89d04f7f055a511cdf15f3c5b67096976d1593f",
+        "head_sha": "a406f3d6e78c4714269418581a79a17a01e89b1e",
+        "diff_sha256": "0ad0a64edf21751af79788a62dcc03552b2143cb233eaffd6f5e1d3024c2eb80",
+        "jobs": {"fetch": "success", "provider": "success", "validate": "success"},
+        "advisory_artifact_id": 15676456071,
+        "advisory_status": "shadow-unverified",
+        "advisory_outcome": "revision-required",
+        "finding": "Detected the contradiction between an unconfirmed reservation and its recorded approval.",
+        "cleanup": "Verified that the repository arm, environment permit, and OAuth secret were absent; no pilot active."
+      },
+      "revisit_after": "First reproducible B1V versus B3 development comparison, or an earlier documented review bottleneck or uncovered risk.",
+      "remaining": "Unattended advisory delivery, trusted publisher, calibration, and separate owner decision for required-check activation."
+    },
+    "offline_s2_05_exception": {
+      "owner_quote": "ok go ahead",
+      "context": "Agreed to park automated review and return to the next thesis milestone with a narrow offline S2-05 exception.",
+      "scope": "S2-05 local, development-only audit and outcome-blind design of the P6/P9 corpus; this is not authority to generate the evaluation inventory.",
+      "unchanged_requirements": ["remote CI", "documented independent review", "hold on other Stage 2 dispatches"],
+      "not_authorized": ["new development pin", "model calls", "paid compute", "pilot execution", "final freeze", "confirmatory collection"]
+    },
     "evidence_rule": "Recorded results bind verified_pr_head only. Any later head must independently pass its own checks before merge.",
-    "note": "CI repair merged with merged-head remote green. S2-05 remains undispatched until S2-CR-01 is calibrated and enforced."
+    "note": "The general dispatch hold remains in force except for the narrow owner-authorized offline S2-05 scope. The successful advisory run does not satisfy calibration or required-check enforcement."
   },
   "date": "2026-10-12",
   "repository": "enobius/conditional-autonomy",
@@ -98,14 +135,14 @@
   },
   "summary": {
     "stage2_total": 16,
-    "stage2_ready": 1,
+    "stage2_ready": 0,
     "stage2_blocked": 14,
-    "stage2_in_progress": 0,
+    "stage2_in_progress": 1,
     "stage2_done": 1,
     "separate_regression_follow_ups": 1,
-    "ready": ["S2-05"],
-    "dispatched": [],
-    "readiness_note": "Ready means dependencies and applicable owner gates satisfied; it does not authorize dispatch. S2-02 awaits shared-definition contract approval; S2-06 awaits resolution of its conditional environment-contract gate."
+    "ready": [],
+    "dispatched": ["S2-05"],
+    "readiness_note": "S2-05 is in progress under the offline exception only. S2-02 awaits shared-definition contract approval; S2-06 awaits resolution of its conditional environment-contract gate. Comparison runners and all execution remain blocked by their own gates."
   },
   "issues": [
     {
@@ -220,8 +257,27 @@
       "title": "Diverse generated P6/P9 bases with matched disruptions",
       "stage": 2,
       "tier": "mid",
-      "status": "ready",
-      "dispatched": false,
+      "status": "in_progress",
+      "dispatched": true,
+      "active_scope": "Offline engineering audit only; the approved ticket exit remains open.",
+      "offline_audit": {
+        "command": "python -m tools.stage2_p6p9_corpus_audit",
+        "scope": "Exhaustive diagnostic of the 120 existing generator v2 offsets, not an evaluation inventory or a model result.",
+        "canonical_report_sha256": "922f22b1a05e36a8842270ac168913dc4d9548e6561484d5c6e6fbce3e657813",
+        "fresh_process_matches": 2,
+        "semantic_bases": 120,
+        "notification_replay_verified_pairs": 120,
+        "independently_checked_feasible": {"p6_static": 120, "p9_post_notification": 120},
+        "fixed_plan_passes_per_120": {
+          "p6_reference": {"p6_static": 120, "p9_post_notification": 0},
+          "p9_recovery_reference": {"p6_static": 120, "p9_post_notification": 120},
+          "p6_early_sides_control": {"p6_static": 61, "p9_post_notification": 0}
+        },
+        "p6_reference_blocked_by_notified_arrival": 120,
+        "draft_core_development_draws_matching_core_test_offset": {"matching": 7, "draws": 10},
+        "model_calls": 0,
+        "conclusion": "One tested recovery plan works everywhere. Semantic distinctness and a valid disruption do not establish plan diversity; do not promote this generator to an evaluation inventory."
+      },
       "github_number": 26,
       "url": "https://github.com/enobius/conditional-autonomy/issues/26",
       "depends_on": [
